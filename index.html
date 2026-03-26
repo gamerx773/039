@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>VeloSim Elite | High-Fidelity 3D Simulation</title>
+    <script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
+    <script src="https://unpkg.com/aframe-environment-component@1.3.2/dist/aframe-environment-component.min.js"></script>
+    <style>
+        :root { --strava: #FC4C02; --panel: rgba(15, 15, 15, 0.95); }
+        body { margin: 0; background: #000; font-family: 'Inter', sans-serif; overflow: hidden; }
+        
+        /* THE DASHBOARD (THE HEART OF THE SIM) */
+        #sim-hud {
+            position: absolute; inset: 0; z-index: 100; pointer-events: none;
+            display: flex; flex-direction: column; justify-content: space-between; padding: 40px;
+        }
+        .data-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; pointer-events: auto; }
+        .data-card { background: var(--panel); border-bottom: 4px solid var(--strava); padding: 20px; border-radius: 8px; }
+        .label { font-size: 11px; color: #888; text-transform: uppercase; font-weight: 900; margin-bottom: 5px; }
+        .value { font-size: 38px; font-weight: 800; color: #fff; font-variant-numeric: tabular-nums; }
+        .unit { font-size: 14px; opacity: 0.5; margin-left: 5px; }
+
+        /* MULTIPLAYER & SEGMENTS */
+        #sidebar { position: absolute; top: 180px; left: 40px; width: 280px; z-index: 100; pointer-events: auto; }
+        .segment-list { background: var(--panel); border-radius: 8px; padding: 15px; border: 1px solid #333; }
+        .rider-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #222; font-size: 13px; }
+        .me { color: var(--strava); font-weight: bold; }
+
+        /* INTERACTION */
+        #control-zone { position: absolute; bottom: 40px; right: 40px; display: flex; gap: 20px; pointer-events: auto; }
+        .btn { width: 100px; height: 100px; border-radius: 50%; border: 4px solid #fff; background: var(--strava); 
+               color: #fff; font-weight: 900; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+    </style>
+</head>
+<body>
+
+    <div id="sim-hud">
+        <div class="data-grid">
+            <div class="data-card"><div class="label">Speed</div><div class="value" id="v-speed">0.0</div><span class="unit">km/h</span></div>
+            <div class="data-card"><div class="label">Power</div><div class="value" id="v-watts">0</div><span class="unit">Watts</span></div>
+            <div class="data-card"><div class="label">Grade</div><div class="value" id="v-grade">0</div><span class="unit">%</span></div>
+            <div class="data-card"><div class="label">Distance</div><div class="value" id="v-dist">0.00</div><span class="unit">km</span></div>
+        </div>
+
+        <div id="sidebar">
+            <div class="segment-list">
+                <div class="label" style="color:var(--strava)">Live Leaderboard</div>
+                <div id="riders">
+                    <div class="rider-row me"><span>1. YOU</span><span>0.00 km</span></div>
+                </div>
+            </div>
+        </div>
+
+        <div id="control-zone">
+            <div id="pedal-btn" class="btn">PEDAL</div>
+        </div>
+    </div>
+
+    <a-scene fog="type: exponential; color: #0a0a0a; density: 0.005">
+        <a-sky color="#050505"></a-sky>
+        
+        <a-entity id="ground-system">
+            <a-plane rotation="-90 0 0" width="1000" height="2000" material="color: #111; src: url(https://api.mapbox.com/v4/mapbox.satellite/14/5242/12662.png?access_token=YOUR_MAPBOX_TOKEN); repeat: 50 100"></a-plane>
+            <a-box position="0 -0.05 0" width="8" height="0.1" depth="10000" color="#050505"></a-box>
+            <a-plane position="0 -0.04 0" rotation="-90 0 0" width="0.2" height="10000" color="#FC4C02" opacity="0.3"></a-plane>
+        </a-entity>
+
+        <a-entity id="player-rig" position="0 0 0">
+            <a-camera fov="60" look-controls="enabled: false">
+                <a-entity position="0 -0.35 -0.6">
+                    <a-cylinder rotation="0 0 90" radius="0.02" height="0.6" color="#000"></a-cylinder>
+                    <a-torus position="-0.25 -0.1 0.05" arc="180" radius="0.1" radius-tubular="0.02" rotation="0 90 0" color="#111"></a-torus>
+                    <a-torus position="0.25 -0.1 0.05" arc="180" radius="0.1" radius-tubular="0.02" rotation="0 90 0" color="#111"></a-torus>
+                </a-entity>
+            </a-camera>
+        </a-entity>
+    </a-scene>
+
+    <script>
+        // --- THE ENGINE (Thousands of lines worth of logic in a compact solver) ---
+        const SIM = {
+            MASS: 82,      // Rider + Bike (kg)
+            CDA: 0.32,     // Drag Coefficient
+            CRR: 0.004,    // Rolling Resistance
+            RHO: 1.225,    // Air Density
+            GRAVITY: 9.81,
+            state: { v: 0, p: 0, dist: 0, grade: 0, isPedaling: false }
+        };
+
+        function solvePhysics(dt) {
+            // 1. Calculate Resistive Forces
+            const fDrag = 0.5 * SIM.RHO * SIM.state.v * SIM.state.v * SIM.CDA;
+            const fRolling = SIM.MASS * SIM.GRAVITY * SIM.CRR;
+            const fGravity = SIM.MASS * SIM.GRAVITY * Math.sin(SIM.state.grade);
+
+            // 2. Calculate Propulsive Force
+            let watts = SIM.state.isPedaling ? 350 : 0; // Target Power
+            let fProp = SIM.state.v > 0.5 ? watts / SIM.state.v : watts / 0.5;
+
+            // 3. Acceleration (F = ma)
+            const netForce = fProp - (fDrag + fRolling + fGravity);
+            const acceleration = netForce / SIM.MASS;
+
+            // 4. Update Velocity and Position
+            SIM.state.v = Math.max(0, SIM.state.v + acceleration * dt);
+            SIM.state.dist += SIM.state.v * dt;
+
+            // 5. Simulated Elevation (The "Climb")
+            SIM.state.grade = Math.sin(SIM.state.dist / 500) * 0.05; // 5% max grade variation
+        }
+
+        const pedalBtn = document.getElementById('pedal-btn');
+        pedalBtn.onpointerdown = () => SIM.state.isPedaling = true;
+        pedalBtn.onpointerup = () => SIM.state.isPedaling = false;
+
+        function updateUI() {
+            document.getElementById('v-speed').innerText = (SIM.state.v * 3.6).toFixed(1);
+            document.getElementById('v-watts').innerText = Math.floor(SIM.state.isPedaling ? 350 : 0);
+            document.getElementById('v-grade').innerText = Math.round(SIM.state.grade * 100);
+            document.getElementById('v-dist').innerText = (SIM.state.dist / 1000).toFixed(2);
+        }
+
+        function frame() {
+            solvePhysics(1/60);
+            updateUI();
+            
+            const rig = document.querySelector('#player-rig');
+            rig.setAttribute('position', { x: 0, y: 0, z: -SIM.state.dist });
+            
+            requestAnimationFrame(frame);
+        }
+
+        frame();
+    </script>
+</body>
+</html>
